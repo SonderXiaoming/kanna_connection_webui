@@ -12,8 +12,8 @@ import type { DashboardInfo } from "@/globals/apimodels";
 import { show_notice } from "@/globals/until";
 import { get_dashboard_api, get_dashboard_renew_api } from "@/globals/api";
 
-var data = ref<DashboardInfo>({
-  user_id: "1791800364",
+const data = ref<DashboardInfo>({
+  user_id: "",
   name: "桥本环奈",
   priority: 0,
   clan_name: "环奈连结",
@@ -32,6 +32,8 @@ const router = useRouter();
 const group_id = route.params.group_id as string;
 const notice_type = ref(0);
 const dialog_visible = ref(false);
+const loading = ref(true);
+const controller = new AbortController();
 const cancel = ref(false);
 const notice_option = [
   { type: 0, label1: "预约BOSS", label2: "取消预约 ", color: "primary" },
@@ -45,11 +47,23 @@ function notice(type: number, _cancel: boolean = false) {
   notice_type.value = type;
 }
 axios
-  .get(get_dashboard_api(group_id), { withCredentials: true })
-  .then((response: AxiosResponse<DashboardInfo>) => {
-    data.value = response.data;
+  .get(get_dashboard_api(group_id), {
+    withCredentials: true,
+    signal: controller.signal,
+    timeout: 30000,
   })
-  .catch((error: Error | AxiosError) => api_error_handle(error));
+  .then((response: AxiosResponse<DashboardInfo>) => {
+    if (!controller.signal.aborted) data.value = response.data;
+  })
+  .catch((error: Error | AxiosError) => {
+    if (!axios.isCancel(error)) {
+      eventSource.value.close();
+      api_error_handle(error);
+    }
+  })
+  .finally(() => {
+    loading.value = false;
+  });
 
 const api_error_handle = (error: Error | AxiosError) => {
   // 错误处理
@@ -78,17 +92,23 @@ const eventSource = ref<EventSource>(
 );
 
 const initEventSource = () => {
+  let disconnected = false;
+  eventSource.value.onopen = () => {
+    disconnected = false;
+  };
   eventSource.value.onmessage = function (event: MessageEvent) {
     data.value = JSON.parse(event.data);
   };
 
   eventSource.value.onerror = function (error: Event) {
-    show_notice("实时连接暂时中断，正在自动重连");
+    if (!disconnected) show_notice("实时连接暂时中断，正在自动重连");
+    disconnected = true;
   };
 };
 
 // 在组件卸载时关闭 EventSource
 onUnmounted(() => {
+  controller.abort();
   if (eventSource.value) {
     eventSource.value.close();
   }
@@ -104,7 +124,7 @@ initEventSource();
     </el-aside>
     <el-main class="dash-broad-main">
       <HeaderMenu :priority="data.priority"></HeaderMenu>
-      <el-scrollbar class="info-scrollbar">
+      <el-scrollbar class="info-scrollbar" v-loading="loading">
         <el-container>
           <el-main>
             <BossPanel

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import axios from "axios";
 import { ElNotification } from "element-plus";
@@ -16,6 +16,11 @@ const route = useRoute();
 const router = useRouter();
 let eventSource: EventSource | null = null;
 let generation = 0;
+let settingsController: AbortController | null = null;
+let retryTimer: number | null = null;
+const authenticatedPage = computed(
+  () => route.path !== "/" && route.path !== "/login"
+);
 
 function closeStream() {
   eventSource?.close();
@@ -32,7 +37,11 @@ function deliver(event: NotificationEvent, delivery: number) {
   const body = event.body || "点击查看最新内容";
   let systemDelivered = false;
 
-  if (delivery > 0 && "Notification" in window && Notification.permission === "granted") {
+  if (
+    delivery > 0 &&
+    "Notification" in window &&
+    Notification.permission === "granted"
+  ) {
     try {
       const notification = new Notification(title, {
         body,
@@ -61,14 +70,20 @@ function deliver(event: NotificationEvent, delivery: number) {
 }
 
 async function refreshStream() {
+  if (retryTimer) window.clearTimeout(retryTimer);
+  retryTimer = null;
   const currentGeneration = ++generation;
+  settingsController?.abort();
+  settingsController = null;
   closeStream();
-  if (route.path === "/" || route.path === "/login") return;
+  if (!authenticatedPage.value) return;
+  const controller = new AbortController();
+  settingsController = controller;
 
   try {
     const response = await axios.get<NotificationSetting>(
       notification_settings_api,
-      { withCredentials: true }
+      { withCredentials: true, signal: controller.signal, timeout: 15000 }
     );
     if (currentGeneration !== generation || !response.data.enabled) return;
 
@@ -83,8 +98,17 @@ async function refreshStream() {
         // 忽略单条格式错误的事件，后续事件仍可继续接收。
       }
     };
-  } catch {
-    // 未登录或服务暂时不可用时保持静默；路由变化会再次连接。
+  } catch (error) {
+    if (
+      currentGeneration === generation &&
+      authenticatedPage.value &&
+      !axios.isCancel(error) &&
+      !(axios.isAxiosError(error) && error.response?.status === 401)
+    ) {
+      retryTimer = window.setTimeout(() => void refreshStream(), 30000);
+    }
+  } finally {
+    if (settingsController === controller) settingsController = null;
   }
 }
 
@@ -92,13 +116,15 @@ function settingsChanged() {
   void refreshStream();
 }
 
-watch(() => route.fullPath, refreshStream);
+watch(authenticatedPage, refreshStream);
 onMounted(() => {
   window.addEventListener("notification-settings-changed", settingsChanged);
   void refreshStream();
 });
 onBeforeUnmount(() => {
   generation += 1;
+  if (retryTimer) window.clearTimeout(retryTimer);
+  settingsController?.abort();
   closeStream();
   window.removeEventListener("notification-settings-changed", settingsChanged);
 });

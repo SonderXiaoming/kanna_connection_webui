@@ -1,5 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from "vue";
+import {
+  computed,
+  onBeforeUnmount,
+  onMounted,
+  reactive,
+  ref,
+  watch,
+} from "vue";
 import { useRoute, useRouter } from "vue-router";
 import axios from "axios";
 import { ElMessageBox } from "element-plus";
@@ -65,6 +72,7 @@ const data = ref<UserInfo>({
   },
 });
 const loading = ref(true);
+let userController: AbortController | null = null;
 const binding = ref(false);
 const loggingOut = ref(false);
 const savingNotification = ref(false);
@@ -167,11 +175,17 @@ function formatDate(timestamp: number) {
 }
 
 async function loadUser() {
+  userController?.abort();
+  const controller = new AbortController();
+  userController = controller;
   loading.value = true;
   try {
     const response = await axios.get<UserInfo>(user_api, {
       withCredentials: true,
+      signal: controller.signal,
+      timeout: 30000,
     });
+    if (controller.signal.aborted) return;
     data.value = response.data;
     data.value.notification.event_types ||= [
       "notice",
@@ -187,15 +201,18 @@ async function loadUser() {
       activeTab.value = "overview";
     }
     if (activeTab.value === "admin" && response.data.is_superuser) {
-      await loadAdminUsers();
+      void loadAdminUsers();
     }
     if (activeTab.value === "notifications") {
-      await loadNotificationInbox();
+      void loadNotificationInbox();
     }
   } catch (error) {
-    apiError(error, "用户信息加载失败");
+    if (!axios.isCancel(error)) apiError(error, "用户信息加载失败");
   } finally {
-    loading.value = false;
+    if (userController === controller) {
+      userController = null;
+      loading.value = false;
+    }
   }
 }
 
@@ -215,7 +232,11 @@ async function bindAccount() {
     await ElMessageBox.confirm(
       "校验绑定信息会立即登录PCR账号，可能顶掉当前游戏客户端。请确认游戏已退出或你接受掉线风险。",
       "确认登录并绑定",
-      { type: "warning", confirmButtonText: "确认登录", cancelButtonText: "取消" }
+      {
+        type: "warning",
+        confirmButtonText: "确认登录",
+        cancelButtonText: "取消",
+      }
     );
     binding.value = true;
     const payload: Record<string, string | number> = {
@@ -426,10 +447,11 @@ watch(activeTab, (tab) => {
   if (tab === "notifications") void loadNotificationInbox();
 });
 onMounted(loadUser);
+onBeforeUnmount(() => userController?.abort());
 </script>
 
 <template>
-  <div class="account-page" v-loading="loading">
+  <div class="account-page">
     <header class="account-cover">
       <img src="../assets/img/user.jpg" alt="" />
       <div class="cover-shade"></div>
@@ -468,7 +490,7 @@ onMounted(loadUser);
       </div>
     </section>
 
-    <main class="account-shell">
+    <main class="account-shell" v-loading="loading">
       <el-tabs v-model="activeTab" class="account-tabs">
         <el-tab-pane name="overview">
           <template #label

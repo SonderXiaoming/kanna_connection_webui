@@ -65,6 +65,9 @@ let refreshTimer: number | null = null;
 let groupSearchTimer: number | null = null;
 let groupRequestId = 0;
 let contentRequestId = 0;
+let groupController: AbortController | null = null;
+let contentController: AbortController | null = null;
+let disposed = false;
 const GROUP_PAGE_SIZE = 20;
 
 const currentGroup = computed(
@@ -126,8 +129,16 @@ function roleTag(role: string) {
 }
 
 async function loadGroups(reset = true) {
-  if (!reset && (!groupHasMore.value || groupLoadingMore.value)) return;
+  if (disposed) return;
+  if (
+    !reset &&
+    (groupLoading.value || !groupHasMore.value || groupLoadingMore.value)
+  )
+    return;
   const requestId = ++groupRequestId;
+  groupController?.abort();
+  const controller = new AbortController();
+  groupController = controller;
   const nextPage = reset ? 1 : groupPage.value + 1;
   if (reset) groupLoading.value = true;
   else groupLoadingMore.value = true;
@@ -136,6 +147,8 @@ async function loadGroups(reset = true) {
     const requested = groupPinnedId.value;
     const response = await axios.get<GroupListResponse>(groups_api, {
       withCredentials: true,
+      signal: controller.signal,
+      timeout: 30000,
       params: {
         page: nextPage,
         page_size: GROUP_PAGE_SIZE,
@@ -165,15 +178,16 @@ async function loadGroups(reset = true) {
         groups.value.find((group) => group.group_id === requested)?.group_id ||
         groups.value[0]?.group_id ||
         null;
-      if (next) await selectGroup(next, false);
+      if (next) void selectGroup(next, false);
     }
   } catch (error) {
-    if (requestId !== groupRequestId) return;
+    if (requestId !== groupRequestId || axios.isCancel(error)) return;
     handleError(error, "公会列表加载失败");
   } finally {
     if (requestId === groupRequestId) {
       groupLoading.value = false;
       groupLoadingMore.value = false;
+      groupController = null;
     }
   }
 }
@@ -194,6 +208,7 @@ function handleGroupScroll(event: Event) {
 }
 
 async function selectGroup(groupId: number, updateRoute = true) {
+  cancelContentRequest();
   groupRailOpen.value = false;
   selectedGroupId.value = groupId;
   selectedGroupSummary.value =
@@ -201,6 +216,7 @@ async function selectGroup(groupId: number, updateRoute = true) {
   management.value = null;
   operations.value = null;
   analytics.value = null;
+  selectedAccount.value = "";
   if (updateRoute) {
     await router.replace({
       path: "/clans",
@@ -210,17 +226,48 @@ async function selectGroup(groupId: number, updateRoute = true) {
   await loadCurrentTab();
 }
 
-async function loadCurrentTab() {
-  if (!selectedGroupId.value) return;
-  const requestId = ++contentRequestId;
+function cancelContentRequest() {
+  contentRequestId += 1;
+  contentController?.abort();
+  contentController = null;
+  if (refreshTimer) window.clearTimeout(refreshTimer);
+  refreshTimer = null;
+}
+
+function scheduleRefresh() {
+  if (refreshTimer) window.clearTimeout(refreshTimer);
+  refreshTimer = null;
+  if (!disposed && !document.hidden && activeTab.value === "operations") {
+    refreshTimer = window.setTimeout(() => void loadCurrentTab(true), 10000);
+  }
+}
+
+async function loadCurrentTab(background = false) {
+  if (disposed || !selectedGroupId.value) return;
+  if (background && contentController) return;
+  cancelContentRequest();
+  const requestId = contentRequestId;
+  const controller = new AbortController();
+  contentController = controller;
+  const config = {
+    withCredentials: true,
+    signal: controller.signal,
+    timeout: 30000,
+  };
   const groupId = selectedGroupId.value;
-  contentLoading.value = true;
+  const currentData = {
+    members: management.value,
+    operations: operations.value,
+    analytics: analytics.value,
+  };
+  contentLoading.value =
+    !currentData[activeTab.value as keyof typeof currentData];
   try {
     if (activeTab.value === "members") {
       const response = (
         await axios.get<ClanManagementResponse>(
           get_group_management_api(groupId),
-          { withCredentials: true }
+          config
         )
       ).data;
       if (requestId === contentRequestId) management.value = response;
@@ -228,7 +275,7 @@ async function loadCurrentTab() {
       const response = (
         await axios.get<ClanOperationsResponse>(
           get_group_operations_api(groupId),
-          { withCredentials: true }
+          config
         )
       ).data;
       if (requestId !== contentRequestId) return;
@@ -241,20 +288,31 @@ async function loadCurrentTab() {
       const response = (
         await axios.get<ClanAnalyticsResponse>(
           get_group_analytics_api(groupId),
-          { withCredentials: true }
+          config
         )
       ).data;
       if (requestId === contentRequestId) analytics.value = response;
     }
   } catch (error) {
-    if (requestId !== contentRequestId) return;
-    handleError(error, "公会数据加载失败");
+    if (requestId !== contentRequestId || axios.isCancel(error)) return;
+    if (
+      !background ||
+      (axios.isAxiosError(error) && error.response?.status === 401)
+    ) {
+      handleError(error, "公会数据加载失败");
+    }
   } finally {
-    if (requestId === contentRequestId) contentLoading.value = false;
+    if (requestId === contentRequestId) {
+      contentController = null;
+      contentLoading.value = false;
+      scheduleRefresh();
+    }
   }
 }
 
 async function changeTab(tab: string) {
+  if (tab === activeTab.value) return;
+  cancelContentRequest();
   activeTab.value = tab;
   if (selectedGroupId.value) {
     await router.replace({
@@ -313,7 +371,11 @@ async function startMonitor() {
     await ElMessageBox.confirm(
       "启动出刀监控会登录所选PCR账号，并可能顶掉正在运行的游戏客户端。确认继续吗？",
       "确认登录并启动监控",
-      { type: "warning", confirmButtonText: "确认启动", cancelButtonText: "取消" }
+      {
+        type: "warning",
+        confirmButtonText: "确认启动",
+        cancelButtonText: "取消",
+      }
     );
     actionLoading.value = "monitor";
     const response = await axios.post(
@@ -459,16 +521,26 @@ watch(groupSearch, () => {
   }, 250);
 });
 
+function visibilityChanged() {
+  if (document.hidden) {
+    if (refreshTimer) window.clearTimeout(refreshTimer);
+    refreshTimer = null;
+  } else if (activeTab.value === "operations") {
+    void loadCurrentTab(true);
+  }
+}
+
 onMounted(() => {
   void loadGroups();
-  refreshTimer = window.setInterval(() => {
-    if (activeTab.value === "operations" && selectedGroupId.value)
-      void loadCurrentTab();
-  }, 10000);
+  document.addEventListener("visibilitychange", visibilityChanged);
 });
 onBeforeUnmount(() => {
-  if (refreshTimer) window.clearInterval(refreshTimer);
+  disposed = true;
+  groupRequestId += 1;
+  groupController?.abort();
+  cancelContentRequest();
   if (groupSearchTimer) window.clearTimeout(groupSearchTimer);
+  document.removeEventListener("visibilitychange", visibilityChanged);
 });
 </script>
 

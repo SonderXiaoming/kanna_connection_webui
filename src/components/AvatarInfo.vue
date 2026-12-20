@@ -17,13 +17,22 @@ const props = withDefaults(
 
 const router = useRouter();
 const sourceIndex = ref(0);
-const avatarSources = computed(() => [
-  get_avatar_api(props.qq_id),
-  `https://q1.qlogo.cn/g?b=qq&nk=${encodeURIComponent(props.qq_id)}&s=140`,
-  fallbackAvatar,
-]);
+const avatarSources = computed(() =>
+  /^\d+$/.test(String(props.qq_id)) && Number(props.qq_id) > 0
+    ? [
+        get_avatar_api(props.qq_id),
+        `https://q1.qlogo.cn/g?b=qq&nk=${encodeURIComponent(
+          props.qq_id
+        )}&s=140`,
+        fallbackAvatar,
+      ]
+    : [fallbackAvatar]
+);
 const avatarSource = computed(
-  () => avatarSources.value[Math.min(sourceIndex.value, avatarSources.value.length - 1)]
+  () =>
+    avatarSources.value[
+      Math.min(sourceIndex.value, avatarSources.value.length - 1)
+    ]
 );
 const avatarStyle = computed(() => ({
   width: `${props.size}px`,
